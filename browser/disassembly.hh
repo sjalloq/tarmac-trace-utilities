@@ -45,6 +45,7 @@ class DisassemblyFile {
     size_t find_line_for_pc(uint64_t trace_pc) const;
     const DisasmLine &line_at(size_t idx) const;
     size_t total_lines() const;
+    uint64_t get_load_offset() const { return load_offset; }
 };
 
 #endif // TARMAC_BROWSER_DISASSEMBLY_HH

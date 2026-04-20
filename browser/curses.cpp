@@ -750,6 +750,16 @@ class DisassemblyDisplay : public Window {
     std::string current_func_name;
     bool pc_found;
 
+    // Search state (less-like: /, ?, n, N)
+    size_t match_line;
+    std::string last_pattern;
+    int last_search_dir; // +1 forward, -1 backward
+    char minibuf_reqtype;
+
+    // Callback invoked when the user asks to jump the trace view to
+    // the address of the currently-selected disassembly line.
+    std::function<void(uint64_t)> on_jump_to_pc;
+
     void clamp_topline()
     {
         int total = (int)disasm.total_lines();
@@ -757,11 +767,46 @@ class DisassemblyDisplay : public Window {
         topline = max(topline, 0);
     }
 
+    void ensure_visible(size_t line_idx)
+    {
+        int visible_height = h - 1;
+        if (visible_height < 1)
+            visible_height = 1;
+        int screen_pos = (int)line_idx - topline;
+        if (screen_pos >= 0 && screen_pos < visible_height)
+            return;
+        topline = (int)line_idx - visible_height / 3;
+        clamp_topline();
+    }
+
+    // Return the trace-space PC for the given line. If the line
+    // isn't itself an instruction, scan forward for the nearest
+    // following instruction or function header. Returns 0 if no
+    // suitable address is found. The objdump file stores
+    // image-space addresses, so load_offset is added back.
+    uint64_t trace_pc_for_line(size_t line_idx) const
+    {
+        size_t n = disasm.total_lines();
+        for (size_t i = line_idx; i < n; i++) {
+            const DisasmLine &dl = disasm.line_at(i);
+            if (dl.type == DisasmLine::Instruction ||
+                dl.type == DisasmLine::FunctionHeader)
+                return dl.address + disasm.get_load_offset();
+        }
+        return 0;
+    }
+
   public:
     DisassemblyDisplay(DisassemblyFile &disasm_)
         : Window(), disasm(disasm_), w(0), h(0), topline(0),
-          current_pc_line(SIZE_MAX), pc_found(false)
+          current_pc_line(SIZE_MAX), pc_found(false),
+          match_line(SIZE_MAX), last_search_dir(+1), minibuf_reqtype(0)
     {
+    }
+
+    void set_jump_callback(std::function<void(uint64_t)> cb)
+    {
+        on_jump_to_pc = std::move(cb);
     }
 
     int get_height_for_width(int /*w*/) { return 0; }
@@ -847,12 +892,12 @@ class DisassemblyDisplay : public Window {
             const DisasmLine &dl = disasm.line_at(line_idx);
             bool is_current = (pc_found &&
                                (size_t)line_idx == current_pc_line);
+            bool is_match = ((size_t)line_idx == match_line);
 
             string fitted = expand_and_fit(dl.text, w);
 
             if (is_current) {
                 setattr(ATTR_DISASM_CURRENT);
-                addstr(fitted.c_str());
             } else {
                 int attr;
                 switch (dl.type) {
@@ -870,8 +915,12 @@ class DisassemblyDisplay : public Window {
                     break;
                 }
                 setattr(attr);
-                addstr(fitted.c_str());
             }
+            if (is_match)
+                attron(A_UNDERLINE);
+            addstr(fitted.c_str());
+            if (is_match)
+                attroff(A_UNDERLINE);
         }
 
         // Draw status line
@@ -884,11 +933,96 @@ class DisassemblyDisplay : public Window {
             } else {
                 status = "Disassembly";
             }
+            if (!last_pattern.empty()) {
+                char dirch = (last_search_dir > 0 ? '/' : '?');
+                status += "  ";
+                status += dirch;
+                status += last_pattern;
+            }
             status = rpad(status, w);
             move(y + visible_height, x);
             setattr(focused ? ATTR_STATUSLINE : ATTR_STATUSLINE_DIM);
             addstr(status.c_str());
         }
+    }
+
+    // Search for last_pattern starting from match_line (exclusive) in
+    // the given direction. If no prior match exists, start from the
+    // current PC line, else the top of the visible area.
+    // Returns true on success; updates match_line and scrolls to it.
+    bool do_search(int dir)
+    {
+        if (last_pattern.empty())
+            return false;
+
+        size_t n = disasm.total_lines();
+        if (n == 0)
+            return false;
+
+        size_t start;
+        if (match_line != SIZE_MAX) {
+            // step away from the current match
+            if (dir > 0) {
+                if (match_line + 1 >= n)
+                    return false;
+                start = match_line + 1;
+            } else {
+                if (match_line == 0)
+                    return false;
+                start = match_line - 1;
+            }
+        } else if (current_pc_line != SIZE_MAX) {
+            start = current_pc_line;
+        } else {
+            start = (size_t)max(0, topline);
+        }
+
+        if (dir > 0) {
+            for (size_t i = start; i < n; i++) {
+                if (disasm.line_at(i).text.find(last_pattern) !=
+                    string::npos) {
+                    match_line = i;
+                    ensure_visible(i);
+                    return true;
+                }
+            }
+        } else {
+            for (size_t i = start + 1; i > 0; i--) {
+                if (disasm.line_at(i - 1).text.find(last_pattern) !=
+                    string::npos) {
+                    match_line = i - 1;
+                    ensure_visible(i - 1);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    void minibuf_reply(string text) override
+    {
+        if (minibuf_reqtype != '/' && minibuf_reqtype != '?')
+            return;
+        int dir = (minibuf_reqtype == '/') ? +1 : -1;
+        minibuf_reqtype = 0;
+
+        if (text.empty()) {
+            // Empty pattern: treat as "repeat last search"
+            if (last_pattern.empty())
+                return;
+        } else {
+            last_pattern = text;
+        }
+        last_search_dir = dir;
+
+        // When starting a fresh search, search from the current PC
+        // line (or topline) rather than from the previous match.
+        if (!text.empty())
+            match_line = SIZE_MAX;
+
+        if (!do_search(dir))
+            screen->minibuf_error(
+                format(_("Pattern not found: {}"), last_pattern));
     }
 
     bool process_key(int c);
@@ -899,6 +1033,11 @@ class DisassemblyDisplay : public Window {
             {"Up, Down", _("Scroll disassembly by one line")},
             {"PgUp, PgDn", _("Scroll disassembly by a page")},
             {"<, >", _("Shrink / grow the disassembly panel")},
+            {"/", _("Search forward for text")},
+            {"?", _("Search backward for text")},
+            {"n", _("Repeat last search in the same direction")},
+            {"N", _("Repeat last search in the opposite direction")},
+            {"Return", _("Jump trace view to the matched address")},
         };
     }
 };
@@ -910,6 +1049,39 @@ bool DisassemblyDisplay::process_key(int c)
         return true;
     } else if (c == '>') {
         screen->adjust_side_panel(+5);
+        return true;
+    } else if (c == '/') {
+        screen->minibuf_ask(_("Search forward: "), this);
+        minibuf_reqtype = '/';
+        return true;
+    } else if (c == '?') {
+        screen->minibuf_ask(_("Search backward: "), this);
+        minibuf_reqtype = '?';
+        return true;
+    } else if (c == 'n' || c == 'N') {
+        if (last_pattern.empty()) {
+            screen->minibuf_error(_("No previous search pattern"));
+            return true;
+        }
+        int dir = (c == 'n') ? last_search_dir : -last_search_dir;
+        if (!do_search(dir))
+            screen->minibuf_error(
+                format(_("Pattern not found: {}"), last_pattern));
+        return true;
+    } else if (c == '\r' || c == '\n') {
+        if (match_line == SIZE_MAX) {
+            screen->minibuf_error(
+                _("No selected line (search with / or ? first)"));
+            return true;
+        }
+        uint64_t pc = trace_pc_for_line(match_line);
+        if (!pc) {
+            screen->minibuf_error(
+                _("No instruction address associated with this line"));
+            return true;
+        }
+        if (on_jump_to_pc)
+            on_jump_to_pc(pc);
         return true;
     }
 
@@ -1075,13 +1247,23 @@ class TraceBuffer : public Window {
         }
     }
 
-    void goto_pc(unsigned long long pc, int dir)
+    bool goto_pc(unsigned long long pc, int dir)
     {
         if (vu.goto_pc(pc, dir)) {
             selected_event = UINT_MAX;
             update_scrtop(false, 1, 2);
             update_other_windows();
+            return true;
         }
+        return false;
+    }
+
+    // Try forward first, then backward. Used for "jump to this PC
+    // from anywhere" callers (e.g. the disassembly panel), which
+    // don't care about direction.
+    bool goto_pc_any(unsigned long long pc)
+    {
+        return goto_pc(pc, +1) || goto_pc(pc, -1);
     }
 
     void goto_cpu_exception(int dir)
@@ -2589,6 +2771,12 @@ void run_browser(Browser &br, bool use_terminal_colours,
         disasm_disp = std::make_unique<DisassemblyDisplay>(*disasm);
         tbuf.set_disasm_display(disasm_disp.get());
         scr.set_side_panel(disasm_disp.get());
+        disasm_disp->set_jump_callback(
+            [&tbuf, &scr](uint64_t image_addr) {
+                if (!tbuf.goto_pc_any(image_addr))
+                    scr.minibuf_error(
+                        _("Address not found in trace"));
+            });
     }
 
     initscr();
