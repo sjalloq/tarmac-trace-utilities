@@ -31,6 +31,7 @@
 #include "libtarmac/reporter.hh"
 #include "libtarmac/tarmacutil.hh"
 
+#include <cctype>
 #include <climits>
 #include <cstring>
 #include <fstream>
@@ -388,6 +389,12 @@ class Screen : public Window {
 
         if (win_help)
             win_help->set_size(w, h);
+
+        // Windows only repaint the columns they own, so when the
+        // layout changes (e.g. the side panel is hidden or resized)
+        // force a full repaint to clear whatever the old layout left
+        // behind.
+        clearok(stdscr, true);
     }
 
     void set_main_window(Window *mainwin)
@@ -1266,6 +1273,59 @@ class TraceBuffer : public Window {
         return goto_pc(pc, +1) || goto_pc(pc, -1);
     }
 
+    void report_pc_not_found(unsigned long long pc, int dir)
+    {
+        screen->minibuf_error(format(dir > 0
+                                         ? _("No later visit to PC {:#x}")
+                                         : _("No earlier visit to PC {:#x}"),
+                                     pc));
+    }
+
+    // Return true if 's' consists solely of hex digits, in which case
+    // 'out' receives its value. Used so that a PC typed as a bare hex
+    // string ("ACE0CAFE") works, even though the expression language
+    // would otherwise read that as an identifier, or a digits-only
+    // string such as "08000004" as a decimal number.
+    static bool parse_bare_hex(const string &s, unsigned long long &out)
+    {
+        if (s.empty() || s.size() > 16)
+            return false;
+        for (char c : s)
+            if (!isxdigit((unsigned char)c))
+                return false;
+        out = stoull(s, nullptr, 16);
+        return true;
+    }
+
+    // Handle the text typed at the 'p' / 'P' prompt. The text is
+    // first tried as an expression (so symbols, registers and 0x
+    // constants behave as documented); if that fails to parse or
+    // names a PC that isn't in the trace, a bare hex reading is
+    // tried as a fallback. Throws invalid_argument only if the text
+    // is neither a valid expression nor bare hex.
+    void goto_pc_from_text(const string &text, int dir)
+    {
+        unsigned long long hexpc = 0;
+        bool have_hex = parse_bare_hex(text, hexpc);
+
+        unsigned long long exprpc = 0;
+        bool have_expr = false;
+        try {
+            exprpc = vu.evaluate_expression_addr(text);
+            have_expr = true;
+        } catch (const invalid_argument &) {
+            if (!have_hex)
+                throw;
+        }
+
+        if (have_expr && goto_pc(exprpc, dir))
+            return;
+        if (have_hex && (!have_expr || hexpc != exprpc) && goto_pc(hexpc, dir))
+            return;
+
+        report_pc_not_found(have_hex ? hexpc : exprpc, dir);
+    }
+
     void goto_cpu_exception(int dir)
     {
         if (vu.goto_cpu_exception(dir)) {
@@ -1355,7 +1415,7 @@ class TraceBuffer : public Window {
         return {
             {"Up, Down", _("Step by one visible instruction")},
             {"PgUp, PgDn", _("Move by a screenful of visible trace")},
-            {"Home, End", _("Jump to the start or end of the trace")},
+            {"Home, End (or g, G)", _("Jump to the start or end of the trace")},
             {"^L", _("Scroll to cycle the current location between middle, top "
                      "and bottom")},
             {"t", _("Jump to a specified time position")},
@@ -1415,10 +1475,10 @@ class TraceBuffer : public Window {
                 selected_event = UINT_MAX;
             }
             return true;
-        } else if (c == KEY_HOME) {
+        } else if (c == KEY_HOME || c == 'g') {
             goto_buffer_limit(false);
             return true;
-        } else if (c == KEY_END) {
+        } else if (c == KEY_END || c == 'G') {
             goto_buffer_limit(true);
             return true;
         } else if (c == KEY_NPAGE) {
@@ -1576,8 +1636,9 @@ class TraceBuffer : public Window {
             return true;
         } else if (c == 'n' || c == 'N') {
             unsigned long long pc;
-            if (vu.get_current_pc(pc))
-                goto_pc(pc, c == 'n' ? +1 : -1);
+            int dir = (c == 'n' ? +1 : -1);
+            if (vu.get_current_pc(pc) && !goto_pc(pc, dir))
+                report_pc_not_found(pc, dir);
             return true;
         } else if (c == 'e' || c == 'E') {
             goto_cpu_exception(c == 'e' ? +1 : -1);
@@ -1669,10 +1730,10 @@ class TraceBuffer : public Window {
                               br.index.lineno_offset);
                 break;
             case 'p':
-                goto_pc(vu.evaluate_expression_addr(text), +1);
+                goto_pc_from_text(text, +1);
                 break;
             case 'P':
-                goto_pc(vu.evaluate_expression_addr(text), -1);
+                goto_pc_from_text(text, -1);
                 break;
             case '?':
                 re_search(text, -1);
@@ -2762,11 +2823,15 @@ void TraceBuffer::update_other_windows_diff(unsigned line)
 void run_browser(Browser &br, bool use_terminal_colours,
                  DisassemblyFile *disasm)
 {
+    // Declared before the Screen and TraceBuffer so that it is
+    // destroyed after them: their destructors trigger resize_wins(),
+    // which calls set_size() on the side panel.
+    std::unique_ptr<DisassemblyDisplay> disasm_disp;
+
     Screen scr(br);
     TraceBuffer tbuf(br);
     scr.set_main_window(&tbuf);
 
-    std::unique_ptr<DisassemblyDisplay> disasm_disp;
     if (disasm) {
         disasm_disp = std::make_unique<DisassemblyDisplay>(*disasm);
         tbuf.set_disasm_display(disasm_disp.get());
