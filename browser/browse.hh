@@ -96,6 +96,12 @@ class Browser : public IndexNavigator {
         void visible_to_logical_node(SeqOrderPayload &visnode,
                                      SeqOrderPayload *lognode);
 
+        // Find the physical line range of the function body at call
+        // depth 'fold_depth' which contains 'physline' (or which
+        // 'physline' immediately follows).
+        void physline_range_at_depth(unsigned physline, unsigned fold_depth,
+                                     unsigned *firstline, unsigned *lastline);
+
         bool lookup_register(const RegisterId &r, uint64_t &out);
 
       public:
@@ -149,6 +155,15 @@ class Browser : public IndexNavigator {
 
         void set_fold_state(unsigned firstline, unsigned lastline,
                             unsigned mindepth, unsigned maxdepth);
+
+        // Fold or unfold every call to the function whose entry point
+        // is 'pc' that the indexer recognised as a call. Returns the
+        // number of calls affected. If 'visits' is non-null it
+        // receives the number of times 'pc' was executed at all, so
+        // callers can distinguish "never executed" from "executed but
+        // never recognised as a call".
+        unsigned fold_calls_to_pc(unsigned long long pc, bool fold,
+                                  unsigned *visits = nullptr);
 
         // This function can evaluate an expression which refers to
         // symbols in the image, and also the values of registers at

@@ -1326,6 +1326,56 @@ class TraceBuffer : public Window {
         report_pc_not_found(have_hex ? hexpc : exprpc, dir);
     }
 
+    // Handle the text typed at the 'f' / 'F' prompt: fold or unfold
+    // every recognised call to the named function. Accepts the same
+    // forms as the PC prompt (expression, symbol name, or bare hex).
+    void fold_calls_from_text(const string &text, bool fold)
+    {
+        unsigned long long hexpc = 0;
+        bool have_hex = parse_bare_hex(text, hexpc);
+
+        unsigned long long exprpc = 0;
+        bool have_expr = false;
+        try {
+            exprpc = vu.evaluate_expression_addr(text);
+            have_expr = true;
+        } catch (const invalid_argument &) {
+            if (!have_hex)
+                throw;
+        }
+
+        unsigned long long pc = have_expr ? exprpc : hexpc;
+        unsigned visits = 0;
+        unsigned n = vu.fold_calls_to_pc(pc, fold, &visits);
+        if (visits == 0 && have_hex && have_expr && hexpc != exprpc) {
+            pc = hexpc;
+            n = vu.fold_calls_to_pc(pc, fold, &visits);
+        }
+
+        if (visits == 0) {
+            screen->minibuf_error(
+                format(_("{} is never executed in this trace"), text));
+            return;
+        }
+        if (n == 0) {
+            screen->minibuf_error(format(
+                _("{} runs {} times but never as a recognised call (calls "
+                  "are only recognised once they return)"),
+                text, visits));
+            return;
+        }
+        screen->minibuf_info(format(fold ? _("Folded {} calls to {}")
+                                         : _("Unfolded {} calls to {}"),
+                                    n, text));
+
+        // And restore display sanity.
+        vu.update_visible_node();
+        vu.update_logical_node();
+        update_scrtop(false, 1, 2);
+        update_other_windows();
+        selected_event = UINT_MAX;
+    }
+
     void goto_cpu_exception(int dir)
     {
         if (vu.goto_cpu_exception(dir)) {
@@ -1442,6 +1492,7 @@ class TraceBuffer : public Window {
             {"[, ]", _("Fold / unfold everything nested inside the innermost "
                        "unfolded function call at this position")},
             {"{, }", _("Maximally fold / unfold the entire trace buffer")},
+            {"f, F", _("Fold / unfold every call to a specified function")},
             {"", ""},
             {"F6", _("Toggle syntax highlighting")},
             {"F7", _("Toggle symbolic display of branch targets")},
@@ -1540,18 +1591,35 @@ class TraceBuffer : public Window {
             unsigned firstline, lastline, depth;
             if (!vu.physline_range_for_containing_function(
                     vu.curr_visible_node, &firstline, &lastline, &depth)) {
-                screen->minibuf_error(_("No function call to fold up here"));
-                return true;
+                // We're at the outermost call depth, so there is no
+                // enclosing function to fold with '-'. But '[' and
+                // ']' still make sense: treat the whole trace as the
+                // enclosing function, so that '[' folds every call
+                // made from the top level.
+                SeqOrderPayload last;
+                if (c == '-' || c == '_' ||
+                    !vu.br.find_buffer_limit(true, &last)) {
+                    screen->minibuf_error(
+                        _("No function call to fold up here (this is "
+                          "the outermost call depth)"));
+                    return true;
+                }
+                firstline = 1;
+                lastline =
+                    last.trace_file_firstline + last.trace_file_lines - 1;
+                depth = 0;
             }
 
             // Set the folding state in this range to a uniform value
-            // depending on which keystroke we're handling.
+            // depending on which keystroke we're handling. The
+            // maxdepth passed to set_fold_state is exclusive: lines
+            // with call depth in [0, maxdepth) remain visible.
             if (c == ']')
                 depth = UINT_MAX; // unfold everything
-            else if (c != '[')
-                depth--; // fold up even this function
+            else if (c == '[')
+                depth++; // keep this function visible, hide its callees
             else
-                ; // depth already has the right value
+                ; // hide this function's own lines (depth 'depth') too
             vu.set_fold_state(firstline, lastline, 0, depth);
 
             // And restore display sanity.
@@ -1633,6 +1701,13 @@ class TraceBuffer : public Window {
         } else if (c == 'm') {
             screen->minibuf_ask(_("Show memory at address: "), this);
             minibuf_reqtype = 'm';
+            return true;
+        } else if (c == 'f' || c == 'F') {
+            screen->minibuf_ask((c == 'f'
+                                     ? _("Fold all calls to function: ")
+                                     : _("Unfold all calls to function: ")),
+                                this);
+            minibuf_reqtype = c;
             return true;
         } else if (c == 'n' || c == 'N') {
             unsigned long long pc;
@@ -1740,6 +1815,10 @@ class TraceBuffer : public Window {
                 break;
             case '/':
                 re_search(text, +1);
+                break;
+            case 'f':
+            case 'F':
+                fold_calls_from_text(text, minibuf_reqtype == 'f');
                 break;
             case 'm': {
                 MemoryDisplayStartAddr addr;
