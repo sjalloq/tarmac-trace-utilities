@@ -775,8 +775,22 @@ files.
 Its command-line syntax looks like this:
   ``tarmac-browser`` [ *options* ] *trace-file-name*
 
-All the options in `Common functionality`_ are supported. No
-additional options or arguments are recognized by this tool.
+All the options in `Common functionality`_ are supported. In addition,
+the following options are recognized:
+
+``--disassembly=``\ *disassembly-file* (or ``--dis=``)
+  Load an ``objdump -d`` style disassembly of the program being traced,
+  and show it in a side pane to the right of the trace, following the
+  current position. The addresses in the disassembly file are assumed
+  to be in image space, so the same load offset is applied to them as
+  to the ELF image given by `--image`_. See `Disassembly pane`_ for the
+  commands available in that pane. The pane needs a terminal at least
+  100 columns wide.
+
+``--no-colour`` (or ``--no-color``)
+  Do not use colour in the terminal display. Colour is also disabled
+  if the ``NO_COLOR`` environment variable is set to a non-empty
+  value.
 
 Demonstration
 .............
@@ -953,8 +967,9 @@ Up and Down
 PgUp, PgDn
   Move up or down by a whole screenful.
 
-Home, End
-  Go to the top or bottom of the trace file.
+Home, End (or ``g``, ``G``)
+  Go to the top or bottom of the trace file. The letter keys are
+  provided for terminals whose Home and End keys are not recognized.
 
 Ctrl-L
   Scroll the trace pane so that the current position cycles between
@@ -985,6 +1000,16 @@ Ctrl-L
   Unfold the entire trace file, so that no instructions at all are
   hidden from view.
 
+``f`` and ``F``
+  Prompt on the bottom line of the screen for a function, given as a
+  symbol name, an address expression, or a bare hex address, and then
+  fold up (``f``) or unfold (``F``) *every* call to that function in
+  the trace. This is useful for functions such as ``printf`` that are
+  called many times and rarely worth stepping through. Only calls the
+  indexer recognized as such can be folded; if the address was
+  executed but never as a recognized call, the message on the bottom
+  line says so.
+
 ``l``
   Prompt on the bottom line of the screen for a line number, and then
   jump to that line number of the trace file.
@@ -998,7 +1023,8 @@ Ctrl-L
   to the next or previous location in the trace where an instruction
   at that PC was executed. The ``p`` command searches forwards for the
   next visit to that location; ``P`` searches backwards for the
-  previous one.
+  previous one. The address may be an expression, or a bare hex number
+  without the ``0x`` prefix, as trace files print them.
 
 ``n`` and ``N``
   Repeat the previous search for a PC value, without prompting again
@@ -1037,6 +1063,10 @@ Ctrl-L
 ``M``
   Toggle display of a pane showing the MVE vector registers.
 
+``d``
+  Toggle display of the disassembly pane, if a disassembly file was
+  provided via the ``--disassembly`` option. See `Disassembly pane`_.
+
 ``a``
   Highlight one of the trace lines relating to the instruction just
   before the current position. Pressing ``a`` repeatedly will cycle
@@ -1067,6 +1097,34 @@ F7
   instructions shown in the trace have their target addresses replaced
   with symbolic names derived from the ELF file. Pressing F7 toggles
   that substitution on and off.
+
+Disassembly pane
+................
+
+If a disassembly file was loaded with ``--disassembly``, this pane
+shows it to the right of the trace, with the line for the instruction
+at the current position highlighted, and the name of the function
+containing it in the pane's status line. The pane scrolls
+automatically to follow the current position. Its own commands are:
+
+Up, Down, PgUp, PgDn
+  Scroll the disassembly by a line or a screenful.
+
+``<`` and ``>``
+  Make the pane narrower or wider.
+
+``/`` and ``?``
+  Prompt for a text pattern, and search forwards (``/``) or backwards
+  (``?``) for the next disassembly line containing it. The match is
+  underlined.
+
+``n`` and ``N``
+  Repeat the previous search in the same or the opposite direction.
+
+Return
+  Jump the trace pane to the next visit to the address of the matched
+  line (or, if the match is not itself an instruction, the next
+  instruction after it).
 
 Register and memory panes
 .........................
