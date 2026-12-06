@@ -816,12 +816,21 @@ bool Browser::TraceView::physline_range_for_containing_function(
     if (fold_depth == 0)
         return false;
 
-    // Now find the limits of the function at this depth, by searching
-    // for the next/previous node at less than fold_depth.
     unsigned physlinehere = node.trace_file_firstline + node.trace_file_lines;
+    physline_range_at_depth(physlinehere, fold_depth, firstline, lastline);
+    *depth = fold_depth;
+    return true;
+}
 
+void Browser::TraceView::physline_range_at_depth(unsigned physline,
+                                                 unsigned fold_depth,
+                                                 unsigned *firstline,
+                                                 unsigned *lastline)
+{
+    // Find the limits of the function at this depth, by searching
+    // for the next/previous node at less than fold_depth.
     unsigned foldedlineafter =
-        br.lrt_translate(physlinehere - 1, 0, UINT_MAX, 0, fold_depth);
+        br.lrt_translate(physline - 1, 0, UINT_MAX, 0, fold_depth);
     unsigned physlinefirstwithin =
         br.lrt_translate(foldedlineafter - 1, 0, fold_depth, 0, UINT_MAX) + 2;
     *firstline = physlinefirstwithin;
@@ -841,8 +850,56 @@ bool Browser::TraceView::physline_range_for_containing_function(
         assert(ret);
         *lastline = last.trace_file_firstline + last.trace_file_lines - 1;
     }
-    *depth = fold_depth;
-    return true;
+}
+
+unsigned Browser::TraceView::fold_calls_to_pc(unsigned long long pc, bool fold,
+                                              unsigned *visits)
+{
+    pc &= ~(unsigned long long)1;
+
+    unsigned nvisits = 0, naffected = 0;
+
+    // Last physical line already covered by a fold range set in this
+    // call. Visits are enumerated in trace order, so a visit inside
+    // that range is a recursive call nested within one we've already
+    // handled, and must not override the enclosing range's state.
+    unsigned covered_to = 0;
+
+    ByPCPayload finder, found;
+    finder.pc = pc;
+    finder.trace_file_firstline = 0;
+    while (index.bypctree.succ(index.bypcroot, finder, &found, nullptr) &&
+           found.pc == pc) {
+        finder = found;
+        nvisits++;
+
+        if (found.trace_file_firstline <= covered_to)
+            continue;
+
+        // The indexer only assigns a greater call depth to the first
+        // instruction of a callee once it has matched the call with
+        // its return. A visit that isn't deeper than its predecessor
+        // is a plain branch target (or an unmatched call), and there
+        // is nothing to fold.
+        SeqOrderPayload node, prev;
+        if (!br.node_at_line(found.trace_file_firstline, &node) ||
+            !br.get_previous_node(node, &prev) ||
+            node.call_depth <= prev.call_depth)
+            continue;
+
+        unsigned depth = node.call_depth;
+        unsigned firstline, lastline;
+        physline_range_at_depth(node.trace_file_firstline +
+                                    node.trace_file_lines,
+                                depth, &firstline, &lastline);
+        set_fold_state(firstline, lastline, 0, fold ? depth - 1 : UINT_MAX);
+        covered_to = lastline;
+        naffected++;
+    }
+
+    if (visits)
+        *visits = nvisits;
+    return naffected;
 }
 
 bool Browser::TraceView::physline_range_for_folded_function_after(
