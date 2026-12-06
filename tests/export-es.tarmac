@@ -1,0 +1,24 @@
+Tarmac Text Rev 3t
+         68 clk ES  EXC [1] Reset
+                    R MSP_S  00010000
+                    R XPSR  01000000
+                    BR (00000100) T
+         70 clk ES  (00000100:4801)     T thrd_s:         LDR      r0,0x108
+                    LD 00000100  ........ 12345678 ........ ........   S:0000000000000100  NM NSH
+                    R R0   12345678
+         76 clk ES  (00000102:480c)     T thrd_s:         LDR      r0,0x134                        <_start	/src/start.S:30>
+                    LD 00000130  ........ ........ 00000000 ........   S:0000000000000130  NM NSH
+                    R R0   00000000
+         80 clk ES  (00000104:2800)     T thrd_s:         CMP      r0,#0                           <_start	/src/start.S:30+0x2>
+                    R XPSR  61000000
+         80 clk ES  (00000106:d113)     T thrd_s:  CCFAIL BNE      0x130                           <_start	/src/start.S:30+0x4>
+         84 clk ES  (00000108:6008)     T thrd_s:         STR      r0,[r1,#0]                      <memcpy+0x8>
+                    ST 00008000  ........ 00000200 ........ ........   S:0000000000008000  nGnRnE 
+         85 clk ES  (0000010a:e92d4ff0) T thrd_s:         PUSH.W   {r4-r11,lr}                     <f	/src/a.c:1>
+                    ST 0000fff0  ........ ........ 00000111 00000000   S:000000000000fff0  NM NSH
+                       0000ffe0  00000222 00000333 ........ ........   S:000000000000ffe0  NM NSH
+                    R MSP_S  0000ffdc
+         90 clk CADI E simulation_stopped "a\b"
+         93 clk ES  (0000010e:f5007080) T thrd_s:         ADD.W    r0,r0,#0x100                    <f	/src/a.c:3+0x4>
+                    R R0   00000100
+         95 clk ES  (00000112:4b2d)     T thrd_s:         LDR      r3,0x1c8                        <f	/src/a

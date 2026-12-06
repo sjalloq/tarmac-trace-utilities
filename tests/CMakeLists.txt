@@ -293,6 +293,37 @@ add_test(NAME vcd-ldst
   )
 
 # Tests of tarmac-truncate.
+# Run tarmac-export from the source directory with relative paths and
+# an in-memory index, so that the paths in its header line are stable
+# and nothing is written beside the trace.
+add_test(NAME export-no-symbols
+  COMMAND ${test_driver_cmd}
+      --compare reffile:${CMAKE_CURRENT_SOURCE_DIR}/export-quicksort-addr.ref stdout
+      ${CMAKE_BINARY_DIR}/tarmac-export --memory-index quicksort.tarmac
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+add_test(NAME export-symbols
+  COMMAND ${test_driver_cmd}
+      --compare reffile:${CMAKE_CURRENT_SOURCE_DIR}/export-quicksort-symbols.ref stdout
+      ${CMAKE_BINARY_DIR}/tarmac-export --memory-index --image quicksort.elf quicksort.tarmac
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+# A short hand-written ES-style Thumb trace, covering
+# exceptions, CCFAIL, LD/ST rows that continue onto a second line,
+# source annotations after the disassembly and a cut-off last line.
+add_test(NAME export-es
+  COMMAND ${test_driver_cmd}
+      --compare reffile:${CMAKE_CURRENT_SOURCE_DIR}/export-es.ref stdout
+      ${CMAKE_BINARY_DIR}/tarmac-export --memory-index export-es.tarmac
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+add_test(NAME export-outfile
+  COMMAND ${test_driver_cmd}
+      --compare reffile:${CMAKE_CURRENT_SOURCE_DIR}/export-quicksort-symbols.ref outfile:${CMAKE_CURRENT_BINARY_DIR}/export-quicksort.jsonl
+      ${CMAKE_BINARY_DIR}/tarmac-export --memory-index --image quicksort.elf quicksort.tarmac -o ${CMAKE_CURRENT_BINARY_DIR}/export-quicksort.jsonl
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+
 add_test(NAME truncate-crash32
   COMMAND ${test_driver_cmd}
       --compare reffile:${CMAKE_CURRENT_SOURCE_DIR}/truncate/crash32.ref outfile:crash32.truncated
