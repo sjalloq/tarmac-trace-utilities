@@ -212,7 +212,9 @@ class TarmacLineParserImpl {
 
     string line;
     size_t pos, size;
-    const ParseParams &params;
+    // A copy, because callers often pass a temporary such as the
+    // result of IndexReader::parseParams().
+    const ParseParams params;
     set<string> unrecognised_registers_already_reported;
     set<string> unrecognised_system_operations_reported;
     set<string> unrecognised_tarmac_events_reported;
