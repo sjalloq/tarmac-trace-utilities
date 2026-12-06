@@ -168,6 +168,40 @@ add_test(NAME calltree-offset
       ${CMAKE_BINARY_DIR}/tarmac-calltree --image ${CMAKE_CURRENT_SOURCE_DIR}/quicksort.elf ${CMAKE_CURRENT_SOURCE_DIR}/calltree-offset.tarmac
   )
 
+# Test of tarmac-calltree on a trace that stops inside nested calls:
+# quicksort-truncated.tarmac is the first 1480 lines of
+# quicksort.tarmac, which ends five recursive calls deep. The calls
+# still open at the end of the trace must appear in the tree.
+# Expected output is in calltree-quicksort-truncated.ref.
+add_test(NAME calltree-truncated
+  COMMAND ${test_driver_cmd}
+      --compare reffile:${CMAKE_CURRENT_SOURCE_DIR}/calltree-quicksort-truncated.ref stdout
+      ${CMAKE_BINARY_DIR}/tarmac-calltree --image ${CMAKE_CURRENT_SOURCE_DIR}/quicksort.elf ${CMAKE_CURRENT_SOURCE_DIR}/quicksort-truncated.tarmac
+  )
+
+# Test of tarmac-calltree on a small hand-written trace in which a
+# function returns with a different sp from the one it was called
+# with, so the return is not matched as it happens. The call must be
+# shown as returning when its return address is executed, not as
+# still open at the end of the trace.
+# Expected output is in calltree-sp-mismatch.ref.
+add_test(NAME calltree-sp-mismatch
+  COMMAND ${test_driver_cmd}
+      --compare reffile:${CMAKE_CURRENT_SOURCE_DIR}/calltree-sp-mismatch.ref stdout
+      ${CMAKE_BINARY_DIR}/tarmac-calltree ${CMAKE_CURRENT_SOURCE_DIR}/calltree-sp-mismatch.tarmac
+  )
+
+# Test of tarmac-calltree on a small hand-written trace in which a
+# function uses BL as a plain branch, and then returns. The BL looks
+# like a call that never returns, but it is inside a call that has
+# finished, so it must not be shown as open at the end of the trace.
+# Expected output is in calltree-enclosed.ref.
+add_test(NAME calltree-enclosed
+  COMMAND ${test_driver_cmd}
+      --compare reffile:${CMAKE_CURRENT_SOURCE_DIR}/calltree-enclosed.ref stdout
+      ${CMAKE_BINARY_DIR}/tarmac-calltree ${CMAKE_CURRENT_SOURCE_DIR}/calltree-enclosed.tarmac
+  )
+
 # Tests of tarmac-flamegraph on the same quicksort.tarmac trace file.
 # Expected output, with and without symbol annotations from the ELF
 # file, is in flamegraph-quicksort-*.ref.
