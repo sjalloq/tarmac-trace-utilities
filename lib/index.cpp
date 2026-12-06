@@ -256,7 +256,30 @@ void Index::update_pc(unsigned long long pc, unsigned long long next_pc,
 
             found_callrets.insert(CallReturn(it->call_line, +1));
             found_callrets.insert(CallReturn(prev_lineno, -1));
+
+            // Now that this call has returned, nothing called from
+            // inside it can still be active. So discard any pending
+            // call made after it began: either it wasn't really a
+            // call, or we failed to spot its return. This matters
+            // because calls still pending at the end of the trace
+            // are treated as never having returned, and we don't
+            // want to report one of those inside a call that we know
+            // has finished.
+            unsigned returned_call_line = it->call_line;
             pending_calls.erase(it);
+            for (auto pit = pending_calls.begin();
+                 pit != pending_calls.end();) {
+                if (pit->call_line > returned_call_line) {
+                    if (idiags.debug_call_heuristics)
+                        idiags.diag()
+                            << "  discarding pending call @ "
+                            << pit->call_line
+                            << " inside the call that returned" << endl;
+                    pit = pending_calls.erase(pit);
+                } else {
+                    ++pit;
+                }
+            }
         } else if (expected_next_lr != KNOWN_INVALID_PC &&
                    read_memtree_reg(REG_lr(), &lr) &&
                    insns_since_lr_update < BRANCH_LR_WRITE_THRESHOLD &&
@@ -1094,6 +1117,56 @@ void Index::build_call_tree()
      * main seqtree to fill in the call depth fields.
      */
     if (iparams.record_calls) {
+        /*
+         * Any call still pending at the end of the trace never
+         * returned. That's the normal shape of a trace from a system
+         * that hung, or was stopped mid-run: the function containing
+         * the hang, and every caller above it, are still active.
+         * Treat each such call as returning at the end of the trace,
+         * so that those functions get a call depth like any other
+         * (and so can be folded in the browser, and appear in
+         * tarmac-calltree as the open chain of calls leading to the
+         * end of the trace). Inserting the +1 with no matching -1
+         * does exactly that, since the depth count simply never
+         * comes back down.
+         *
+         * Calls whose stack frames have since been popped were
+         * already discarded by update_sp(), so what remains is the
+         * set of calls that still look live.
+         */
+        for (const PendingCall &call : pending_calls) {
+            // First check whether the return address was in fact
+            // executed after the call. If so, the call did return and
+            // we simply failed to match it (usually because sp
+            // differed, e.g. the callee switched stacks), so treat
+            // the first execution of the return address as the
+            // return rather than leaving the call open.
+            ByPCPayload finder, found;
+            finder.pc = call.pc & ~(unsigned long long)1;
+            finder.trace_file_firstline = call.call_line;
+            if (bypctree->succ(bypcroot, finder, &found, nullptr) &&
+                found.pc == finder.pc) {
+                if (idiags.debug_call_heuristics)
+                    idiags.diag()
+                        << "call @ " << call.call_line
+                        << " unmatched, but return address executed @ "
+                        << found.trace_file_firstline << "; treating as return"
+                        << endl;
+                found_callrets.insert(CallReturn(call.call_line, +1));
+                found_callrets.insert(
+                    CallReturn(found.trace_file_firstline, -1));
+                continue;
+            }
+
+            if (idiags.debug_call_heuristics)
+                idiags.diag() << "call @ " << call.call_line
+                              << " never returned; treating as open to "
+                                 "end of trace"
+                              << endl;
+            found_callrets.insert(CallReturn(call.call_line, +1));
+        }
+        pending_calls.clear();
+
         {
             CallDepthCountingTreeWalker visitor(found_callrets);
             seqtree->walk(seqroot, WalkOrder::Inorder, ref(visitor));
