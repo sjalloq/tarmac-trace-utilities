@@ -17,6 +17,7 @@
  */
 
 #include "browse.hh"
+#include "disassembly.hh"
 #include "libtarmac/argparse.hh"
 #include "libtarmac/disktree.hh"
 #include "libtarmac/expr.hh"
@@ -30,10 +31,12 @@
 #include "libtarmac/reporter.hh"
 #include "libtarmac/tarmacutil.hh"
 
+#include <cctype>
 #include <climits>
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <regex>
 #include <sstream>
 #include <stdexcept>
@@ -109,6 +112,13 @@ using std::vector;
     X(HELP_KEY, A_BOLD, A_BOLD, 2, 0, A_BOLD, 2, 0)                            \
     X(HELP_DESCRIPTION, A_NORMAL, A_NORMAL, 7, 0, A_NORMAL, 7, 0)              \
     X(HELP_SCROLL_INDICATOR, A_NORMAL, A_NORMAL, 6, 0, A_NORMAL, 6, 0)         \
+    X(DISASM_TEXT, A_NORMAL, A_NORMAL, 7, 0, A_NORMAL, 7, 0)                   \
+    X(DISASM_ADDRESS, A_BOLD, A_BOLD, 6, 0, A_BOLD, 6, 0)                      \
+    X(DISASM_MNEMONIC, A_BOLD, A_BOLD, 2, 0, A_BOLD, 2, 0)                     \
+    X(DISASM_SOURCE, A_NORMAL, A_NORMAL, 3, 0, A_NORMAL, 3, 0)                 \
+    X(DISASM_FUNCHEADER, A_BOLD, A_BOLD, 5, 0, A_BOLD, 5, 0)                   \
+    X(DISASM_CURRENT, A_REVERSE, A_REVERSE, 7, 0, A_REVERSE, 7, 0)             \
+    X(STATUSLINE_DIM, A_NORMAL, A_NORMAL, 6, 0, A_NORMAL, 6, 0)                \
     /* end of list */
 
 #define ATTR_COLOUR_PAIR_ENUM(name, base, base8, fg8, bg8, base256, fg256,     \
@@ -148,11 +158,13 @@ struct cursorpos {
 class Window {
   protected:
     Screen *screen;
+    bool focused;
 
   public:
-    Window() : screen(NULL) {}
+    Window() : screen(NULL), focused(false) {}
     virtual ~Window() = default;
     virtual void set_screen(Screen *screen_) { screen = screen_; }
+    virtual void set_focused(bool f) { focused = f; }
     virtual void set_size(int w, int h) = 0;
     virtual void draw(int x, int y, cursorpos *cp) = 0;
     virtual bool process_key(int c) { return false; }
@@ -297,6 +309,11 @@ class Screen : public Window {
     vector<Window *> win_subs;
     vector<int> sub_heights;
 
+    Window *win_side;
+    int side_width;
+    int side_pct; // user-controllable percentage of width for side panel
+    bool side_visible;
+
     Window *win_selected;
     Window *win_help;
 
@@ -308,9 +325,22 @@ class Screen : public Window {
 
     bool terminated;
 
+    int left_width() const
+    {
+        if (win_side && side_visible && w >= 100)
+            return w - side_width - 2; // 1 separator + 1 space
+        return w;
+    }
+
   public:
+    // True when the terminal is wide enough to actually render the
+    // side panel. Used by callers so they can report to the user why
+    // a toggle didn't take effect.
+    bool side_panel_displayable() const { return win_side && w >= 100; }
+
     Screen(Browser &br)
-        : Window(), w(0), h(0), win_main(NULL), win_selected(NULL),
+        : Window(), w(0), h(0), win_main(NULL), win_side(NULL),
+          side_width(0), side_pct(40), side_visible(false), win_selected(NULL),
           win_help(NULL), minibuf_active(false), terminated(false)
     {
     }
@@ -325,22 +355,46 @@ class Screen : public Window {
 
     void resize_wins()
     {
+        // Compute side panel width first, so left_width() is correct
+        // for the single sizing pass below.
+        if (win_side && side_visible && w >= 100) {
+            side_width = max(20, w * side_pct / 100);
+            int lw = w - side_width - 2; // 1 separator + 1 space
+            if (lw < 60) {
+                lw = 60;
+                side_width = w - lw - 2;
+            }
+            if (side_width < 20)
+                side_width = 0;
+        } else {
+            side_width = 0;
+        }
+
+        int lw = left_width();
         int total_height = h - 1;
         sub_heights.clear();
         for (auto win : win_subs) {
-            int swh = win->get_height_for_width(w);
+            int swh = win->get_height_for_width(lw);
             swh = min(swh, total_height);
-            win->set_size(w, swh);
+            win->set_size(lw, swh);
             sub_heights.push_back(swh);
             total_height -= swh;
         }
-        if (win_main) {
-            win_main->set_size(w, total_height);
-        }
+        if (win_main)
+            win_main->set_size(lw, total_height);
         main_height = total_height;
+
+        if (win_side && side_width > 0)
+            win_side->set_size(side_width, h - 1);
 
         if (win_help)
             win_help->set_size(w, h);
+
+        // Windows only repaint the columns they own, so when the
+        // layout changes (e.g. the side panel is hidden or resized)
+        // force a full repaint to clear whatever the old layout left
+        // behind.
+        clearok(stdscr, true);
     }
 
     void set_main_window(Window *mainwin)
@@ -370,6 +424,40 @@ class Screen : public Window {
                 return;
             }
         }
+    }
+
+    void set_side_panel(Window *win)
+    {
+        win->set_screen(this);
+        win_side = win;
+        side_visible = true;
+        resize_wins();
+    }
+
+    void remove_side_panel()
+    {
+        if (win_selected == win_side)
+            win_selected = win_main;
+        side_visible = false;
+        resize_wins();
+    }
+
+    void toggle_side_panel()
+    {
+        if (side_visible)
+            remove_side_panel();
+        else if (win_side) {
+            side_visible = true;
+            resize_wins();
+        }
+    }
+
+    void adjust_side_panel(int delta_pct)
+    {
+        if (!win_side || !side_visible)
+            return;
+        side_pct = max(15, min(75, side_pct + delta_pct));
+        resize_wins();
     }
 
     void set_size(int w_, int h_)
@@ -414,16 +502,35 @@ class Screen : public Window {
             cursorpos cp2;
 
             if (win_main) {
+                win_main->set_focused(win_main == win_selected);
                 win_main->draw(x, y, &cp2);
                 if (!minibuf_active && win_main == win_selected)
                     *cp = cp2;
             }
             int yy = y + main_height;
             for (int i = 0; i < win_subs.size(); i++) {
+                win_subs[i]->set_focused(win_subs[i] == win_selected);
                 win_subs[i]->draw(x, yy, &cp2);
                 if (win_subs[i] == win_selected)
                     *cp = cp2;
                 yy += sub_heights[i];
+            }
+
+            // Draw side panel if active
+            if (win_side && side_visible && side_width > 0 && w >= 100) {
+                int side_x = left_width();
+                // Draw vertical separator and padding space
+                setattr(ATTR_DISASM_TEXT);
+                for (int i = 0; i < h - 1; i++) {
+                    move(y + i, x + side_x);
+                    addch('|');
+                    addch(' ');
+                }
+                // Draw side panel
+                win_side->set_focused(win_side == win_selected);
+                win_side->draw(x + side_x + 2, y, &cp2);
+                if (win_side == win_selected)
+                    *cp = cp2;
             }
         } else {
             string blank = rpad("", w);
@@ -509,11 +616,18 @@ class Screen : public Window {
             if (win_selected == win_main) {
                 if (win_subs.size() > 0)
                     win_selected = win_subs[0];
+                else if (win_side && side_visible)
+                    win_selected = win_side;
+            } else if (win_side && side_visible &&
+                       win_selected == win_side) {
+                win_selected = win_main;
             } else {
                 for (int i = 0; i < win_subs.size(); i++) {
                     if (win_selected == win_subs[i]) {
                         if (i + 1 < win_subs.size()) {
                             win_selected = win_subs[i + 1];
+                        } else if (win_side && side_visible) {
+                            win_selected = win_side;
                         } else {
                             win_selected = win_main;
                         }
@@ -635,6 +749,365 @@ void curses_hl_display(const HighlightedLine &line, bool highlight,
     }
 }
 
+class DisassemblyDisplay : public Window {
+    DisassemblyFile &disasm;
+    int w, h;
+    int topline;
+    size_t current_pc_line; // line index in disasm file for current PC
+    std::string current_func_name;
+    bool pc_found;
+
+    // Search state (less-like: /, ?, n, N)
+    size_t match_line;
+    std::string last_pattern;
+    int last_search_dir; // +1 forward, -1 backward
+    char minibuf_reqtype;
+
+    // Callback invoked when the user asks to jump the trace view to
+    // the address of the currently-selected disassembly line.
+    std::function<void(uint64_t)> on_jump_to_pc;
+
+    void clamp_topline()
+    {
+        int total = (int)disasm.total_lines();
+        topline = min(topline, total - (h - 1));
+        topline = max(topline, 0);
+    }
+
+    void ensure_visible(size_t line_idx)
+    {
+        int visible_height = h - 1;
+        if (visible_height < 1)
+            visible_height = 1;
+        int screen_pos = (int)line_idx - topline;
+        if (screen_pos >= 0 && screen_pos < visible_height)
+            return;
+        topline = (int)line_idx - visible_height / 3;
+        clamp_topline();
+    }
+
+    // Return the trace-space PC for the given line. If the line
+    // isn't itself an instruction, scan forward for the nearest
+    // following instruction or function header. Returns 0 if no
+    // suitable address is found. The objdump file stores
+    // image-space addresses, so load_offset is added back.
+    uint64_t trace_pc_for_line(size_t line_idx) const
+    {
+        size_t n = disasm.total_lines();
+        for (size_t i = line_idx; i < n; i++) {
+            const DisasmLine &dl = disasm.line_at(i);
+            if (dl.type == DisasmLine::Instruction ||
+                dl.type == DisasmLine::FunctionHeader)
+                return dl.address + disasm.get_load_offset();
+        }
+        return 0;
+    }
+
+  public:
+    DisassemblyDisplay(DisassemblyFile &disasm_)
+        : Window(), disasm(disasm_), w(0), h(0), topline(0),
+          current_pc_line(SIZE_MAX), pc_found(false),
+          match_line(SIZE_MAX), last_search_dir(+1), minibuf_reqtype(0)
+    {
+    }
+
+    void set_jump_callback(std::function<void(uint64_t)> cb)
+    {
+        on_jump_to_pc = std::move(cb);
+    }
+
+    int get_height_for_width(int /*w*/) { return 0; }
+
+    void set_size(int w_, int h_)
+    {
+        w = w_;
+        h = h_;
+        clamp_topline();
+    }
+
+    void sync_to_pc(uint64_t pc)
+    {
+        current_func_name.clear();
+        size_t line_idx = disasm.find_line_for_pc(pc);
+        if (line_idx == SIZE_MAX) {
+            pc_found = false;
+            current_pc_line = SIZE_MAX;
+            return;
+        }
+
+        pc_found = true;
+        current_pc_line = line_idx;
+
+        for (size_t i = line_idx + 1; i > 0; i--) {
+            const DisasmLine &dl = disasm.line_at(i - 1);
+            if (dl.type == DisasmLine::FunctionHeader) {
+                current_func_name = dl.func_name;
+                break;
+            }
+        }
+
+        // Check if current PC line is already visible
+        int visible_height = h - 1; // subtract status line
+        if (visible_height < 1)
+            visible_height = 1;
+        int pc_screen_pos = (int)current_pc_line - topline;
+        if (pc_screen_pos >= 0 && pc_screen_pos < visible_height)
+            return; // already visible, don't scroll
+
+        // Position PC at roughly 1/3 from top
+        topline = (int)current_pc_line - visible_height / 3;
+        clamp_topline();
+    }
+
+    // Expand tabs and truncate/pad to exactly 'width' visible characters.
+    static string expand_and_fit(const string &s, int width)
+    {
+        string out;
+        out.reserve(width);
+        for (char c : s) {
+            if (out.size() >= (size_t)width)
+                break;
+            if (c == '\t') {
+                int spaces = 8 - (out.size() % 8);
+                for (int j = 0; j < spaces && (int)out.size() < width; j++)
+                    out.push_back(' ');
+            } else {
+                out.push_back(c);
+            }
+        }
+        if ((int)out.size() < width)
+            out.append(width - out.size(), ' ');
+        return out;
+    }
+
+    void draw(int x, int y, cursorpos *cp)
+    {
+        cp->visible = false;
+        int visible_height = h - 1; // reserve bottom line for status
+
+        for (int i = 0; i < visible_height; i++) {
+            int line_idx = topline + i;
+            move(y + i, x);
+
+            if (line_idx < 0 || line_idx >= (int)disasm.total_lines()) {
+                setattr(ATTR_DISASM_TEXT);
+                string blank = rpad("", w);
+                addstr(blank.c_str());
+                continue;
+            }
+
+            const DisasmLine &dl = disasm.line_at(line_idx);
+            bool is_current = (pc_found &&
+                               (size_t)line_idx == current_pc_line);
+            bool is_match = ((size_t)line_idx == match_line);
+
+            string fitted = expand_and_fit(dl.text, w);
+
+            if (is_current) {
+                setattr(ATTR_DISASM_CURRENT);
+            } else {
+                int attr;
+                switch (dl.type) {
+                case DisasmLine::FunctionHeader:
+                    attr = ATTR_DISASM_FUNCHEADER;
+                    break;
+                case DisasmLine::Source:
+                    attr = ATTR_DISASM_SOURCE;
+                    break;
+                case DisasmLine::Instruction:
+                    attr = ATTR_DISASM_TEXT;
+                    break;
+                default:
+                    attr = ATTR_DISASM_TEXT;
+                    break;
+                }
+                setattr(attr);
+            }
+            if (is_match)
+                attron(A_UNDERLINE);
+            addstr(fitted.c_str());
+            if (is_match)
+                attroff(A_UNDERLINE);
+        }
+
+        // Draw status line
+        {
+            string status;
+            if (!pc_found) {
+                status = "Disassembly: PC not found";
+            } else if (!current_func_name.empty()) {
+                status = "Disassembly: " + current_func_name;
+            } else {
+                status = "Disassembly";
+            }
+            if (!last_pattern.empty()) {
+                char dirch = (last_search_dir > 0 ? '/' : '?');
+                status += "  ";
+                status += dirch;
+                status += last_pattern;
+            }
+            status = rpad(status, w);
+            move(y + visible_height, x);
+            setattr(focused ? ATTR_STATUSLINE : ATTR_STATUSLINE_DIM);
+            addstr(status.c_str());
+        }
+    }
+
+    // Search for last_pattern starting from match_line (exclusive) in
+    // the given direction. If no prior match exists, start from the
+    // current PC line, else the top of the visible area.
+    // Returns true on success; updates match_line and scrolls to it.
+    bool do_search(int dir)
+    {
+        if (last_pattern.empty())
+            return false;
+
+        size_t n = disasm.total_lines();
+        if (n == 0)
+            return false;
+
+        size_t start;
+        if (match_line != SIZE_MAX) {
+            // step away from the current match
+            if (dir > 0) {
+                if (match_line + 1 >= n)
+                    return false;
+                start = match_line + 1;
+            } else {
+                if (match_line == 0)
+                    return false;
+                start = match_line - 1;
+            }
+        } else if (current_pc_line != SIZE_MAX) {
+            start = current_pc_line;
+        } else {
+            start = (size_t)max(0, topline);
+        }
+
+        if (dir > 0) {
+            for (size_t i = start; i < n; i++) {
+                if (disasm.line_at(i).text.find(last_pattern) !=
+                    string::npos) {
+                    match_line = i;
+                    ensure_visible(i);
+                    return true;
+                }
+            }
+        } else {
+            for (size_t i = start + 1; i > 0; i--) {
+                if (disasm.line_at(i - 1).text.find(last_pattern) !=
+                    string::npos) {
+                    match_line = i - 1;
+                    ensure_visible(i - 1);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    void minibuf_reply(string text) override
+    {
+        if (minibuf_reqtype != '/' && minibuf_reqtype != '?')
+            return;
+        int dir = (minibuf_reqtype == '/') ? +1 : -1;
+        minibuf_reqtype = 0;
+
+        if (text.empty()) {
+            // Empty pattern: treat as "repeat last search"
+            if (last_pattern.empty())
+                return;
+        } else {
+            last_pattern = text;
+        }
+        last_search_dir = dir;
+
+        // When starting a fresh search, search from the current PC
+        // line (or topline) rather than from the previous match.
+        if (!text.empty())
+            match_line = SIZE_MAX;
+
+        if (!do_search(dir))
+            screen->minibuf_error(
+                format(_("Pattern not found: {}"), last_pattern));
+    }
+
+    bool process_key(int c);
+
+    vector<HelpItem> help_text()
+    {
+        return {
+            {"Up, Down", _("Scroll disassembly by one line")},
+            {"PgUp, PgDn", _("Scroll disassembly by a page")},
+            {"<, >", _("Shrink / grow the disassembly panel")},
+            {"/", _("Search forward for text")},
+            {"?", _("Search backward for text")},
+            {"n", _("Repeat last search in the same direction")},
+            {"N", _("Repeat last search in the opposite direction")},
+            {"Return", _("Jump trace view to the matched address")},
+        };
+    }
+};
+
+bool DisassemblyDisplay::process_key(int c)
+{
+    if (c == '<') {
+        screen->adjust_side_panel(-5);
+        return true;
+    } else if (c == '>') {
+        screen->adjust_side_panel(+5);
+        return true;
+    } else if (c == '/') {
+        screen->minibuf_ask(_("Search forward: "), this);
+        minibuf_reqtype = '/';
+        return true;
+    } else if (c == '?') {
+        screen->minibuf_ask(_("Search backward: "), this);
+        minibuf_reqtype = '?';
+        return true;
+    } else if (c == 'n' || c == 'N') {
+        if (last_pattern.empty()) {
+            screen->minibuf_error(_("No previous search pattern"));
+            return true;
+        }
+        int dir = (c == 'n') ? last_search_dir : -last_search_dir;
+        if (!do_search(dir))
+            screen->minibuf_error(
+                format(_("Pattern not found: {}"), last_pattern));
+        return true;
+    } else if (c == '\r' || c == '\n') {
+        if (match_line == SIZE_MAX) {
+            screen->minibuf_error(
+                _("No selected line (search with / or ? first)"));
+            return true;
+        }
+        uint64_t pc = trace_pc_for_line(match_line);
+        if (!pc) {
+            screen->minibuf_error(
+                _("No instruction address associated with this line"));
+            return true;
+        }
+        if (on_jump_to_pc)
+            on_jump_to_pc(pc);
+        return true;
+    }
+
+    int dy = 0;
+    if (c == KEY_DOWN)
+        dy = +1;
+    else if (c == KEY_UP)
+        dy = -1;
+    else if (c == KEY_NPAGE)
+        dy = h - 2;
+    else if (c == KEY_PPAGE)
+        dy = -(h - 2);
+    else
+        return false;
+    topline += dy;
+    clamp_topline();
+    return true;
+}
+
 class TraceBuffer : public Window {
     Browser &br;
     Browser::TraceView vu;
@@ -661,6 +1134,7 @@ class TraceBuffer : public Window {
     NeonRegisterDisplay *neondisp;
     MVERegisterDisplay *mvedisp;
     vector<MemoryDisplay *> mdisps;
+    DisassemblyDisplay *disasm_disp;
     char minibuf_reqtype;
 
     int last_keystroke;
@@ -685,6 +1159,7 @@ class TraceBuffer : public Window {
         srdisp = NULL;
         neondisp = NULL;
         mvedisp = NULL;
+        disasm_disp = NULL;
 
         goto_physline(1);
         set_crdisp(true);
@@ -748,6 +1223,7 @@ class TraceBuffer : public Window {
     void set_mvedisp(bool wanted);
     void add_mdisp(MemoryDisplayStartAddr address);
     void remove_mdisp(MemoryDisplay *mdisp);
+    void set_disasm_display(DisassemblyDisplay *disp) { disasm_disp = disp; }
     void update_other_windows();
     void update_other_windows_diff(unsigned prev_line);
 
@@ -778,13 +1254,126 @@ class TraceBuffer : public Window {
         }
     }
 
-    void goto_pc(unsigned long long pc, int dir)
+    bool goto_pc(unsigned long long pc, int dir)
     {
         if (vu.goto_pc(pc, dir)) {
             selected_event = UINT_MAX;
             update_scrtop(false, 1, 2);
             update_other_windows();
+            return true;
         }
+        return false;
+    }
+
+    // Try forward first, then backward. Used for "jump to this PC
+    // from anywhere" callers (e.g. the disassembly panel), which
+    // don't care about direction.
+    bool goto_pc_any(unsigned long long pc)
+    {
+        return goto_pc(pc, +1) || goto_pc(pc, -1);
+    }
+
+    void report_pc_not_found(unsigned long long pc, int dir)
+    {
+        screen->minibuf_error(format(dir > 0
+                                         ? _("No later visit to PC {:#x}")
+                                         : _("No earlier visit to PC {:#x}"),
+                                     pc));
+    }
+
+    // Return true if 's' consists solely of hex digits, in which case
+    // 'out' receives its value. Used so that a PC typed as a bare hex
+    // string ("ACE0CAFE") works, even though the expression language
+    // would otherwise read that as an identifier, or a digits-only
+    // string such as "08000004" as a decimal number.
+    static bool parse_bare_hex(const string &s, unsigned long long &out)
+    {
+        if (s.empty() || s.size() > 16)
+            return false;
+        for (char c : s)
+            if (!isxdigit((unsigned char)c))
+                return false;
+        out = stoull(s, nullptr, 16);
+        return true;
+    }
+
+    // Handle the text typed at the 'p' / 'P' prompt. The text is
+    // first tried as an expression (so symbols, registers and 0x
+    // constants behave as documented); if that fails to parse or
+    // names a PC that isn't in the trace, a bare hex reading is
+    // tried as a fallback. Throws invalid_argument only if the text
+    // is neither a valid expression nor bare hex.
+    void goto_pc_from_text(const string &text, int dir)
+    {
+        unsigned long long hexpc = 0;
+        bool have_hex = parse_bare_hex(text, hexpc);
+
+        unsigned long long exprpc = 0;
+        bool have_expr = false;
+        try {
+            exprpc = vu.evaluate_expression_addr(text);
+            have_expr = true;
+        } catch (const invalid_argument &) {
+            if (!have_hex)
+                throw;
+        }
+
+        if (have_expr && goto_pc(exprpc, dir))
+            return;
+        if (have_hex && (!have_expr || hexpc != exprpc) && goto_pc(hexpc, dir))
+            return;
+
+        report_pc_not_found(have_hex ? hexpc : exprpc, dir);
+    }
+
+    // Handle the text typed at the 'f' / 'F' prompt: fold or unfold
+    // every recognised call to the named function. Accepts the same
+    // forms as the PC prompt (expression, symbol name, or bare hex).
+    void fold_calls_from_text(const string &text, bool fold)
+    {
+        unsigned long long hexpc = 0;
+        bool have_hex = parse_bare_hex(text, hexpc);
+
+        unsigned long long exprpc = 0;
+        bool have_expr = false;
+        try {
+            exprpc = vu.evaluate_expression_addr(text);
+            have_expr = true;
+        } catch (const invalid_argument &) {
+            if (!have_hex)
+                throw;
+        }
+
+        unsigned long long pc = have_expr ? exprpc : hexpc;
+        unsigned visits = 0;
+        unsigned n = vu.fold_calls_to_pc(pc, fold, &visits);
+        if (visits == 0 && have_hex && have_expr && hexpc != exprpc) {
+            pc = hexpc;
+            n = vu.fold_calls_to_pc(pc, fold, &visits);
+        }
+
+        if (visits == 0) {
+            screen->minibuf_error(
+                format(_("{} is never executed in this trace"), text));
+            return;
+        }
+        if (n == 0) {
+            screen->minibuf_error(format(
+                _("{} runs {} times but never as a recognised call (calls "
+                  "are only recognised once they return)"),
+                text, visits));
+            return;
+        }
+        screen->minibuf_info(format(fold ? _("Folded {} calls to {}")
+                                         : _("Unfolded {} calls to {}"),
+                                    n, text));
+
+        // And restore display sanity.
+        vu.update_visible_node();
+        vu.update_logical_node();
+        update_scrtop(false, 1, 2);
+        update_other_windows();
+        selected_event = UINT_MAX;
     }
 
     void goto_cpu_exception(int dir)
@@ -824,7 +1413,7 @@ class TraceBuffer : public Window {
                 statusline << "   [HIDDEN]";
             string statusstr = rpad(statusline.str(), w);
             move(y + hm1, x);
-            setattr(ATTR_STATUSLINE);
+            setattr(focused ? ATTR_STATUSLINE : ATTR_STATUSLINE_DIM);
             addstr(statusstr.c_str());
         }
 
@@ -876,7 +1465,7 @@ class TraceBuffer : public Window {
         return {
             {"Up, Down", _("Step by one visible instruction")},
             {"PgUp, PgDn", _("Move by a screenful of visible trace")},
-            {"Home, End", _("Jump to the start or end of the trace")},
+            {"Home, End (or g, G)", _("Jump to the start or end of the trace")},
             {"^L", _("Scroll to cycle the current location between middle, top "
                      "and bottom")},
             {"t", _("Jump to a specified time position")},
@@ -890,6 +1479,7 @@ class TraceBuffer : public Window {
             {"S, D", _("Toggle display of the single / double FP registers")},
             {"V, M", _("Toggle display of the NEON or MVE vector registers")},
             {"m", _("Open a memory view at a specified address")},
+            {"d", _("Toggle disassembly side panel")},
             {"", ""},
             {"a", _("Highlight a single event within the current time")},
             {"Return", _("Jump to the previous change to the memory accessed by "
@@ -902,6 +1492,7 @@ class TraceBuffer : public Window {
             {"[, ]", _("Fold / unfold everything nested inside the innermost "
                        "unfolded function call at this position")},
             {"{, }", _("Maximally fold / unfold the entire trace buffer")},
+            {"f, F", _("Fold / unfold every call to a specified function")},
             {"", ""},
             {"F6", _("Toggle syntax highlighting")},
             {"F7", _("Toggle symbolic display of branch targets")},
@@ -935,10 +1526,10 @@ class TraceBuffer : public Window {
                 selected_event = UINT_MAX;
             }
             return true;
-        } else if (c == KEY_HOME) {
+        } else if (c == KEY_HOME || c == 'g') {
             goto_buffer_limit(false);
             return true;
-        } else if (c == KEY_END) {
+        } else if (c == KEY_END || c == 'G') {
             goto_buffer_limit(true);
             return true;
         } else if (c == KEY_NPAGE) {
@@ -1000,18 +1591,35 @@ class TraceBuffer : public Window {
             unsigned firstline, lastline, depth;
             if (!vu.physline_range_for_containing_function(
                     vu.curr_visible_node, &firstline, &lastline, &depth)) {
-                screen->minibuf_error(_("No function call to fold up here"));
-                return true;
+                // We're at the outermost call depth, so there is no
+                // enclosing function to fold with '-'. But '[' and
+                // ']' still make sense: treat the whole trace as the
+                // enclosing function, so that '[' folds every call
+                // made from the top level.
+                SeqOrderPayload last;
+                if (c == '-' || c == '_' ||
+                    !vu.br.find_buffer_limit(true, &last)) {
+                    screen->minibuf_error(
+                        _("No function call to fold up here (this is "
+                          "the outermost call depth)"));
+                    return true;
+                }
+                firstline = 1;
+                lastline =
+                    last.trace_file_firstline + last.trace_file_lines - 1;
+                depth = 0;
             }
 
             // Set the folding state in this range to a uniform value
-            // depending on which keystroke we're handling.
+            // depending on which keystroke we're handling. The
+            // maxdepth passed to set_fold_state is exclusive: lines
+            // with call depth in [0, maxdepth) remain visible.
             if (c == ']')
                 depth = UINT_MAX; // unfold everything
-            else if (c != '[')
-                depth--; // fold up even this function
+            else if (c == '[')
+                depth++; // keep this function visible, hide its callees
             else
-                ; // depth already has the right value
+                ; // hide this function's own lines (depth 'depth') too
             vu.set_fold_state(firstline, lastline, 0, depth);
 
             // And restore display sanity.
@@ -1094,10 +1702,18 @@ class TraceBuffer : public Window {
             screen->minibuf_ask(_("Show memory at address: "), this);
             minibuf_reqtype = 'm';
             return true;
+        } else if (c == 'f' || c == 'F') {
+            screen->minibuf_ask((c == 'f'
+                                     ? _("Fold all calls to function: ")
+                                     : _("Unfold all calls to function: ")),
+                                this);
+            minibuf_reqtype = c;
+            return true;
         } else if (c == 'n' || c == 'N') {
             unsigned long long pc;
-            if (vu.get_current_pc(pc))
-                goto_pc(pc, c == 'n' ? +1 : -1);
+            int dir = (c == 'n' ? +1 : -1);
+            if (vu.get_current_pc(pc) && !goto_pc(pc, dir))
+                report_pc_not_found(pc, dir);
             return true;
         } else if (c == 'e' || c == 'E') {
             goto_cpu_exception(c == 'e' ? +1 : -1);
@@ -1121,6 +1737,19 @@ class TraceBuffer : public Window {
         } else if (c == 'M') {
             // Toggle MVE vector register display window on/off
             set_mvedisp(mvedisp == NULL);
+            return true;
+        } else if (c == 'd') {
+            // Toggle disassembly side panel
+            if (!disasm_disp) {
+                screen->minibuf_error(
+                    _("No disassembly file loaded (use --disassembly)"));
+            } else if (!screen->side_panel_displayable()) {
+                screen->minibuf_error(
+                    _("Terminal too narrow for disassembly panel "
+                      "(need >=100 columns)"));
+            } else {
+                screen->toggle_side_panel();
+            }
             return true;
         } else if (c == '\x0C') { // Ctrl-L
             // Emacs-like ^L handling: on the first press, centre the
@@ -1176,16 +1805,20 @@ class TraceBuffer : public Window {
                               br.index.lineno_offset);
                 break;
             case 'p':
-                goto_pc(vu.evaluate_expression_addr(text), +1);
+                goto_pc_from_text(text, +1);
                 break;
             case 'P':
-                goto_pc(vu.evaluate_expression_addr(text), -1);
+                goto_pc_from_text(text, -1);
                 break;
             case '?':
                 re_search(text, -1);
                 break;
             case '/':
                 re_search(text, +1);
+                break;
+            case 'f':
+            case 'F':
+                fold_calls_from_text(text, minibuf_reqtype == 'f');
                 break;
             case 'm': {
                 MemoryDisplayStartAddr addr;
@@ -1471,7 +2104,7 @@ class RegisterDisplay : public Window {
             }
             string statusstr = rpad(statusline.str(), w);
             move(y + h - 1, x);
-            setattr(ATTR_STATUSLINE);
+            setattr(focused ? ATTR_STATUSLINE : ATTR_STATUSLINE_DIM);
             addstr(statusstr.c_str());
         }
     }
@@ -1921,7 +2554,7 @@ class MemoryDisplay : public Window {
                 statusline << "   following: " << cursor_addr_exprstr;
             string statusstr = rpad(statusline.str(), w);
             move(y + h - 1, x);
-            setattr(ATTR_STATUSLINE);
+            setattr(focused ? ATTR_STATUSLINE : ATTR_STATUSLINE_DIM);
             addstr(statusstr.c_str());
         }
     }
@@ -2246,6 +2879,8 @@ void TraceBuffer::update_other_windows()
     for (auto mdisp : mdisps)
         mdisp->set_memroot(vu.curr_logical_node.memory_root,
                            vu.curr_logical_node.trace_file_firstline);
+    if (disasm_disp)
+        disasm_disp->sync_to_pc(vu.curr_visible_node.pc);
 }
 
 void TraceBuffer::update_other_windows_diff(unsigned line)
@@ -2264,11 +2899,29 @@ void TraceBuffer::update_other_windows_diff(unsigned line)
         mdisp->diff_against_if_not_locked(line);
 }
 
-void run_browser(Browser &br, bool use_terminal_colours)
+void run_browser(Browser &br, bool use_terminal_colours,
+                 DisassemblyFile *disasm)
 {
+    // Declared before the Screen and TraceBuffer so that it is
+    // destroyed after them: their destructors trigger resize_wins(),
+    // which calls set_size() on the side panel.
+    std::unique_ptr<DisassemblyDisplay> disasm_disp;
+
     Screen scr(br);
     TraceBuffer tbuf(br);
     scr.set_main_window(&tbuf);
+
+    if (disasm) {
+        disasm_disp = std::make_unique<DisassemblyDisplay>(*disasm);
+        tbuf.set_disasm_display(disasm_disp.get());
+        scr.set_side_panel(disasm_disp.get());
+        disasm_disp->set_jump_callback(
+            [&tbuf, &scr](uint64_t image_addr) {
+                if (!tbuf.goto_pc_any(image_addr))
+                    scr.minibuf_error(
+                        _("Address not found in trace"));
+            });
+    }
 
     initscr();
     if (!has_colors()) // override if colour isn't even available
@@ -2333,6 +2986,8 @@ int main(int argc, char **argv)
             use_terminal_colours = false;
     }
 
+    string disassembly_filename;
+
     Argparse ap("tarmac-browser", argc, argv);
     TarmacUtility tu;
     tu.add_options(ap);
@@ -2341,11 +2996,19 @@ int main(int argc, char **argv)
     ap.optnoval({"--no-colour", "--no-color"},
                 _("don't use colour in the terminal"),
                 [&]() { use_terminal_colours = false; });
+    ap.optval({"--disassembly", "--dis"}, _("DISFILE"),
+              _("objdump disassembly file to display in a side panel"),
+              [&](const string &s) { disassembly_filename = s; });
     ap.parse();
     tu.setup();
 
+    std::unique_ptr<DisassemblyFile> disasm;
+    if (!disassembly_filename.empty())
+        disasm = std::make_unique<DisassemblyFile>(disassembly_filename,
+                                                   tu.load_offset);
+
     Browser br(tu.trace, tu.image_filename, tu.load_offset);
-    run_browser(br, use_terminal_colours);
+    run_browser(br, use_terminal_colours, disasm.get());
 
     return 0;
 }
