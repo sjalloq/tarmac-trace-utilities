@@ -23,8 +23,8 @@ BASE=main
 TARGET=integration
 BRANCHES=(
     fork/tooling
-    fix/parser-params
-    fix/index-noreturn-calls
+    fix/index-discard-enclosed-calls
+    fix/index-open-calls
     feature/disass-panel
     feature/export
 )
