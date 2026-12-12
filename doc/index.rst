@@ -423,6 +423,65 @@ followed by an ``o`` line indented more deeply, recording the
 activation of the called function. Then all the calls from within that
 function (if any) are listed, at greater depth still.
 
+tarmac-export
+-------------
+
+``tarmac-export`` writes the events in a trace as a stream of JSON
+objects, one per line, for other programs to read.
+
+Its command-line syntax looks like this:
+  ``tarmac-export`` [ *options* ] *trace-file-name*
+
+All the options in `Common functionality`_ are supported. In addition:
+
+``-o`` *file*, ``--output=``\ *file*
+  Write the output to *file* instead of standard output.
+
+The output format is called ``tarmac-events/0``. Here's an example:
+
+.. code-block:: none
+
+  {"k":"hdr","schema":"tarmac-events/0","trace":"trace.tarmac","image":"app.elf"}
+  {"k":"e","t":68,"l":2,"text":"EXC [1] Reset"}
+  {"k":"i","t":70,"l":6,"pc":"0x00000100","op":"0x4801","x":true,"d":0,"fn":"_start","dis":"LDR r0,0x108"}
+  {"k":"m","t":70,"l":7,"rw":"r","a":"0x00000108","sz":4,"v":"0x12345678"}
+  {"k":"r","t":70,"l":8,"reg":"r0","v":"0x12345678"}
+
+The first line is a header giving the format name and the trace and
+image file names as you gave them (``null`` if you gave no image).
+Every other line is one event, in trace order. The ``k`` field says
+what kind of event it is, ``t`` is the timestamp printed in the trace,
+and ``l`` is the line number in the trace file, counting from 1.
+Addresses and values are lower-case hex strings starting ``0x``.
+
+``i``: an instruction.
+  ``pc`` is its address and ``op`` its encoding (``null`` if the
+  instruction fetch failed). ``x`` is ``false`` if the instruction
+  was not executed, for example because it failed its condition.
+  ``d`` is the call depth worked out by the indexer, as shown by
+  `tarmac-calltree`_. ``fn`` is the name of the image symbol
+  containing ``pc``, or ``null``. ``dis`` is the disassembly, with
+  runs of whitespace turned into one space, and without any trailing
+  ``<symbol file:line>`` annotation the trace producer added.
+
+``r``: a register write.
+  ``reg`` is the register name in lower case, using the names Tarmac
+  Trace Utilities knows, so that ``LR`` becomes ``r14``. ``v`` is the
+  value written. Registers the tool does not recognise, such as
+  ``XPSR``, are left out.
+
+``m``: a memory access.
+  ``rw`` is ``r`` or ``w``, ``a`` is the lowest address accessed,
+  ``sz`` is the size in bytes and ``v`` the value, or ``null`` if the
+  trace does not show it. Adjacent bytes from one trace line are joined
+  into accesses of up to 8 bytes.
+
+``e``: any other event, such as an exception or a branch record.
+  ``text`` is the trace line from the event type onwards.
+
+Register and memory events come after the instruction or other event
+they belong to.
+
 tarmac-profile
 --------------
 
